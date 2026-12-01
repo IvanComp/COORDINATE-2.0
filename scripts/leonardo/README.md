@@ -14,14 +14,14 @@ con un doppio clic in Finder (stesso schema di AgenticTimeRobustness).
 
 | File | Cosa fa |
 |---|---|
-| `LEONARDO_1_TEST.command` | Prova veloce: copia il codice, prepara l'ambiente, sottomette due ripetizioni da un giorno e a fine prova riporta risultati e grafici. |
-| `LEONARDO_2_CAMPAGNA_COMPLETA.command` | Campagna completa (chiede conferma). Al termine risultati e grafici arrivano da soli sul Mac, con una notifica. |
-| `LEONARDO_STATO.command` | Stato di job, task completati ed eventuali errori. Rinnova il certificato CINECA se è scaduto. |
-| `LEONARDO_RIPRENDI.command` | Riprende l'ultima campagna dopo job falliti o scaduti, riusando i task già completati. |
-| `LEONARDO_RIPORTA_RISULTATI.command` | Riporta a mano risultati e log e rigenera i grafici (di norma lo fa già l'attesa automatica). |
-| `LEONARDO_RIAVVIA_ATTESA.command` | Riavvia l'attesa automatica sul Mac, ad esempio dopo un riavvio. |
+| `LEONARDO_AVVIA_CAMPAGNA.command` | Campagna completa (chiede conferma): copia il codice, prepara l'ambiente, sottomette i job. Al termine risultati, test statistici e grafici arrivano da soli sul Mac, con una notifica. |
+| `LEONARDO_STATO.command` | Stato di job, task completati ed errori. Rinnova il certificato CINECA, riavvia l'attesa sul Mac se si è fermata e, se la campagna è finita ma i risultati non sono ancora sul Mac, li riporta e rigenera i grafici. |
+| `LEONARDO_RIPRENDI.command` | Riprende la campagna dopo job falliti o scaduti, riusando i task già completati. |
 | `GENERA_GRAFICI.command` | Rigenera figure e tabelle di RQ1–RQ4 dall'ultima campagna riportata. |
 | `RQ4_SCALABILITA_MAC.command` | Esegue sul Mac lo sweep RQ4 (profilo hardware "Commodity") da confrontare con Leonardo. |
+
+Per una prova veloce (2 ripetizioni da un giorno) dal Terminale:
+`bash scripts/leonardo/launch_from_mac.sh test`.
 
 Utente, account Slurm e indirizzo per `step ssh login` sono in
 `ssh_helper.sh` (`LEONARDO_USER`, `SBATCH_ACCOUNT`, `STEP_ACCOUNT`) e si
