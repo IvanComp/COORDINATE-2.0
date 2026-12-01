@@ -1,77 +1,53 @@
 #!/usr/bin/env bash
-# Run ONCE on a LEONARDO login node (compute nodes have no internet).
-# - creates/refreshes .venv with numpy, pandas, scipy
-# - checks the Linux rtlola-cli (the one in the repo root is a macOS binary)
-# - builds one sandbox per repetition under $CAMPAIGN_ROOT
-# - prints the dry-run design of each RQ
 set -euo pipefail
-
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT_DIR"
-source scripts/leonardo/config.sh
-
-module purge 2>/dev/null || true
-for candidate in python/3.12.3 python/3.11.7 python/3.11 python; do
-    module load "$candidate" 2>/dev/null && break
-done
-
-if [[ ! -x .venv/bin/python ]]; then
-    echo "[prepare] Creating .venv"
-    bash scripts/setup_experiments.sh
-fi
-source .venv/bin/activate
-python -m pip install --quiet -r requirements.txt
-python -m pip install --quiet "scipy>=1.11"
-
-if ! .venv/bin/rtlola-cli --version >/dev/null 2>&1; then
-    echo "[prepare] rtlola-cli missing in .venv, trying install_rtlola_venv.sh"
-    bash scripts/install_rtlola_venv.sh
-fi
-.venv/bin/rtlola-cli --version
-export RTLOLA_BINARY_PATH="$ROOT_DIR/.venv/bin/rtlola-cli"
-python scripts/check_rtlola.py
-
-# Expand REPS ("1-10" or "1,3,5") into a list.
-expand_reps() {
-    local spec="$1" part
-    IFS=',' read -ra parts <<< "$spec"
-    for part in "${parts[@]}"; do
-        if [[ "$part" == *-* ]]; then seq "${part%-*}" "${part#*-}"; else echo "$part"; fi
-    done
-}
-
+source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
 mkdir -p "$CAMPAIGN_ROOT"
-echo "[prepare] Campaign root: $CAMPAIGN_ROOT"
-for rep in $(expand_reps "$REPS"); do
-    sb="$CAMPAIGN_ROOT/rep_$(printf '%02d' "$rep")"
-    mkdir -p "$sb/Paper Results"
-    # Code is copied (not linked) so that Path(__file__).resolve() points at
-    # the sandbox and every result file lands in the sandbox.
-    cp "$ROOT_DIR/Paper Results/"*.py "$sb/Paper Results/"
-    for item in sim spec2.rtlola scripts .venv requirements.txt; do
-        ln -sfn "$ROOT_DIR/$item" "$sb/$item"
+if [[ -f "$CAMPAIGN_ROOT/prepared" ]]; then
+    echo "Using prepared campaign at $CAMPAIGN_ROOT"
+    exit 0
+fi
+if ! mkdir "$CAMPAIGN_ROOT/.prepare-lock"; then
+    echo "Preparation is already running for $CAMPAIGN_ROOT" >&2
+    exit 1
+fi
+trap 'rmdir "$CAMPAIGN_ROOT/.prepare-lock"' EXIT
+cd "$REPO_DIR"
+module purge
+if [[ -n "${LEONARDO_PYTHON_MODULE:-}" ]]; then
+    selected="$LEONARDO_PYTHON_MODULE"
+    module load "$selected"
+else
+    selected=
+    for candidate in python/3.12.3 python/3.11.7; do
+        if module load "$candidate" 2>/dev/null; then selected="$candidate"; break; fi
     done
-    echo "[prepare] sandbox ready: $sb"
-done
-
-# Record the exact code version used for the campaign.
-{
-    echo "created: $(date -Iseconds)"
-    echo "git_commit: $(git rev-parse HEAD 2>/dev/null || echo unknown)"
-    echo "git_dirty: $(git status --porcelain 2>/dev/null | wc -l) files"
-    echo "reps: $REPS"
-    echo "rqs: $RQS"
-    echo "extra_args: $EXTRA_ARGS"
-    python -c "import sys,numpy,pandas,scipy; print('python:',sys.version.split()[0],'numpy:',numpy.__version__,'pandas:',pandas.__version__,'scipy:',scipy.__version__)"
-} > "$CAMPAIGN_ROOT/campaign_manifest.txt"
-cat "$CAMPAIGN_ROOT/campaign_manifest.txt"
-
-first="$CAMPAIGN_ROOT/rep_$(printf '%02d' "$(expand_reps "$REPS" | head -1)")"
-IFS=',' read -ra rq_list <<< "$RQS"
-for rq in "${rq_list[@]}"; do
-    echo "[prepare] Dry run $rq (one repetition):"
-    # shellcheck disable=SC2086
-    python scripts/leonardo/run_one_rep.py --sandbox "$first" --rq "$rq" --rep 1 -- --dry-run $EXTRA_ARGS \
-        | grep -E '"total_runs"|"repetitions"|"sim_days"' || true
-done
-echo "[prepare] Done. Next: bash scripts/leonardo/submit_10x.sh test   (then: full)"
+    [[ -n "$selected" ]] || { echo "Set LEONARDO_PYTHON_MODULE to an available Python module." >&2; exit 2; }
+fi
+python3 -c 'import sys; assert sys.version_info >= (3, 11), sys.version'
+printf '%s\n' "$selected" > "$CAMPAIGN_ROOT/python.module"
+mkdir -p "$CAMPAIGN_ROOT/source/Paper Results" "$CAMPAIGN_ROOT/logs"
+cp -R sim scripts "$CAMPAIGN_ROOT/source/"
+cp 'Paper Results/'*.py "$CAMPAIGN_ROOT/source/Paper Results/"
+cp spec2.rtlola requirements.txt "$CAMPAIGN_ROOT/source/"
+python3 -m venv "$CAMPAIGN_ROOT/venv"
+load_campaign_python
+python -m pip install 'numpy>=1.26' 'pandas>=2.0' 'scipy>=1.11' 'psutil>=5.9'
+if [[ -n "${LEONARDO_RTLOLA_BINARY:-}" ]]; then
+    install -m 755 "$LEONARDO_RTLOLA_BINARY" "$RTLOLA_BINARY_PATH"
+else
+    RTLOLA_TARGET_VENV="$CAMPAIGN_ROOT/venv" bash scripts/install_rtlola_venv.sh
+fi
+"$RTLOLA_BINARY_PATH" --version
+python "$CAMPAIGN_ROOT/source/scripts/check_rtlola.py"
+python -m pip freeze > "$CAMPAIGN_ROOT/python.freeze"
+(
+    cd "$CAMPAIGN_ROOT"
+    find source -type f \( -name '*.py' -o -name '*.sh' -o -name '*.slurm' -o -name '*.rtlola' -o -name '*.json' -o -name 'requirements.txt' \) -print0 |
+        sort -z | xargs -0 sha256sum
+    sha256sum venv/bin/rtlola-cli python.freeze python.module
+) > "$CAMPAIGN_ROOT/implementation.sha256"
+revision="${COORDINATE_GIT_REVISION:-$(git rev-parse HEAD)}"
+printf '%s\n' "$revision" > "$CAMPAIGN_ROOT/git_revision.txt"
+printf '%s\n' "$MODE $RQ1_SHARDS $RQ3_SHARDS" > "$CAMPAIGN_ROOT/layout"
+touch "$CAMPAIGN_ROOT/prepared"
+echo "Prepared $CAMPAIGN_ROOT"

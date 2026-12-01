@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import random
+from collections import deque
 
 import numpy as np
 
@@ -37,7 +38,12 @@ OBJECTIVE_MODES = {
     "completion-constrained",
 }
 REWARD_VERSION = "completion-constrained-v2"
-POLICY_VERSION = "service-gated-linucb-v2"
+LEGACY_POLICY_VERSION = "service-gated-linucb-v2"
+STRICT_SD_POLICY_VERSION = "service-gated-linucb-v3"
+BOUNDED_PROBE_POLICY_VERSION = "service-gated-linucb-v4"
+ROLLING_RECOVERY_POLICY_VERSION = "service-gated-linucb-v5"
+FRESH_RECOVERY_POLICY_VERSION = "service-gated-linucb-v6"
+POLICY_VERSION = "service-gated-linucb-v7"
 
 # Each feature describes an observable operating condition available before
 # choosing the next coordination mechanism. Performance outcomes are not
@@ -259,6 +265,12 @@ class ConservativeContextualBandit:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.policy_version = getattr(cfg, "BANDIT_RECOVERY_POLICY", POLICY_VERSION)
+        if self.policy_version not in (
+            LEGACY_POLICY_VERSION, STRICT_SD_POLICY_VERSION, BOUNDED_PROBE_POLICY_VERSION,
+            ROLLING_RECOVERY_POLICY_VERSION, FRESH_RECOVERY_POLICY_VERSION, POLICY_VERSION,
+        ):
+            raise ValueError(f"Unknown BANDIT_RECOVERY_POLICY: {self.policy_version}")
         self.actions = ACTIONS
         self.feature_names = FEATURE_NAMES
         self.dimension = len(self.feature_names)
@@ -280,6 +292,18 @@ class ConservativeContextualBandit:
         self.outcomes = {action: np.zeros(self.dimension) for action in self.actions}
         self.counts = {action: 0 for action in self.actions}
         self.context_counts = {action: {} for action in self.actions}
+        self.sd_recovery_probes = set()
+        self.sd_healthy_on_reliable_network = False
+        self.sd_recovery_network_impaired = False
+        self.sd_recovery_clean_checks = 0
+        self.sd_recovery_clean_probes = 0
+        self.sd_recovery_loss_limit = clamp(cfg_float(cfg, "ADAPTATION_RECOVERY_COMM_FAIL_THRESHOLD", 0.05))
+        probes_per_check = max(1, cfg_int(cfg, "NETWORK_PROBE_SAMPLES_PER_CHECK", 5))
+        self.sd_recovery_min_probes = 3 * probes_per_check
+        self.sd_recovery_min_fresh_probes = 5 * probes_per_check
+        self.fd_recovery_probes = deque(maxlen=12)
+        self.fd_recovery_active = False
+        self.fd_recovery_baseline = None
 
     def _features(self, context):
         return np.asarray(context["features"], dtype=float)
@@ -368,6 +392,7 @@ class ConservativeContextualBandit:
     def select_recovery(self, context, current_architecture):
         estimates, confidences, raw_scores = self.values(context)
         alternatives = [action for action in self.actions if action != current_architecture]
+        protect_sd = self.policy_version != LEGACY_POLICY_VERSION and current_architecture == "semi-decentralized"
         scores = {
             action: (
                 1.0 if self.counts[action] == 0 else min(1.0, raw_scores[action])
@@ -377,11 +402,30 @@ class ConservativeContextualBandit:
         current_value, _ = context_reward(self.cfg, context)
         if current_value is None:
             current_value = estimates.get(current_architecture, 0.0)
+        context_key = self._context_key(context)
+        probe = False
+        if protect_sd:
+            # A degraded SD can still be the best available mechanism.
+            current_value = max(current_value, estimates[current_architecture])
+            supported = {
+                action: estimates[action] - self.ucb_alpha * confidences[action] - self.selection_switch_cost
+                for action in alternatives if self.counts[action] > 0
+            }
+            if (self.policy_version not in (LEGACY_POLICY_VERSION, STRICT_SD_POLICY_VERSION)
+                    and max(supported.values(), default=-math.inf) < current_value + self.improvement_margin):
+                probes = {action: scores[action] for action in alternatives
+                          if (context_key, action) not in self.sd_recovery_probes
+                          and not self.context_counts[action].get(context_key)}
+                if max(probes.values(), default=-math.inf) >= current_value + self.improvement_margin:
+                    supported = probes
+                    probe = True
+            alternatives = list(supported)
+            scores = supported
         scores[current_architecture] = current_value
-        best_alternative = max(alternatives, key=lambda action: (scores[action], estimates[action]))
-        promising = scores[best_alternative] >= current_value + self.improvement_margin
+        best_alternative = max(alternatives, key=lambda action: (scores[action], estimates[action]), default=None)
+        promising = best_alternative is not None and scores[best_alternative] >= current_value + self.improvement_margin
         candidate = best_alternative if promising else current_architecture
-        exploring = promising and self.counts[best_alternative] == 0
+        exploring = promising and (probe or self.counts[best_alternative] == 0)
         return {
             "candidate_architecture": candidate,
             "greedy_architecture": best_alternative,
@@ -394,12 +438,86 @@ class ConservativeContextualBandit:
             "initial_sampling": exploring,
             "improvement_margin": self.improvement_margin,
             "reason": (
-                "untried_recovery_option" if exploring
+                "sd_context_probe" if probe
+                else "untried_recovery_option" if exploring
                 else "linucb_recovery" if promising
+                else "no_supported_sd_improvement" if protect_sd
                 else "insufficient_ucb_improvement"
             ),
-            "context_key": self._context_key(context),
+            "context_key": context_key,
         }
+
+    def record_sd_recovery_probe(self, context, action):
+        self.sd_recovery_probes.add((self._context_key(context), action))
+
+    def observe_fd_recovery(self, context, fresh_probes, fresh_losses):
+        """Detect sustained loss while observed demand is within the normal workload reference."""
+        if self.policy_version != POLICY_VERSION:
+            return
+        self.fd_recovery_probes.append((fresh_probes, fresh_losses))
+        low_demand = context["arrival_rate_norm"] < 1.0
+        probes = sum(batch[0] for batch in self.fd_recovery_probes)
+        losses = sum(batch[1] for batch in self.fd_recovery_probes)
+        loss_rate = losses / probes if probes else 0.0
+        if not low_demand or loss_rate < 0.65:
+            self.fd_recovery_active = False
+            self.fd_recovery_baseline = None
+        elif len(self.fd_recovery_probes) == self.fd_recovery_probes.maxlen and loss_rate >= 0.75:
+            self.fd_recovery_active = True
+
+    def fd_recovery_choice(self, context, enough_trial_feedback):
+        """Trial FD under severe observed loss and retain it only with comparable service."""
+        if not self.fd_recovery_active or not context["completion_available"]:
+            return None
+        if context["terminal_tasks_window"] < 10:
+            return None
+        current = context["current_architecture"]
+        completion = context["completion_rate"]
+        if current == "semi-decentralized" and self.fd_recovery_baseline is None:
+            return "decentralized", "fd_probe_under_sustained_loss"
+        if current == "decentralized" and self.fd_recovery_baseline is not None:
+            if not enough_trial_feedback or completion + self.improvement_margin >= self.fd_recovery_baseline:
+                return current, "fd_retained_under_sustained_loss"
+        return None
+
+    def record_fd_recovery_probe(self, context):
+        self.fd_recovery_baseline = context["completion_rate"]
+
+    def observe_sd_restoration(self, context, service_state, probe_count, fresh_probes=0, fresh_losses=0):
+        """Recognize network recovery after a known healthy SD operating period."""
+        if self.policy_version not in (ROLLING_RECOVERY_POLICY_VERSION, FRESH_RECOVERY_POLICY_VERSION, POLICY_VERSION):
+            return False
+        if probe_count < self.sd_recovery_min_probes:
+            self.sd_recovery_clean_checks = 0
+            self.sd_recovery_clean_probes = 0
+            return False
+        loss = context["network_probe_loss_rate"]
+        reliable = loss <= self.sd_recovery_loss_limit
+        in_sd = context["current_architecture"] == "semi-decentralized"
+        if in_sd and reliable and service_state == "healthy":
+            self.sd_healthy_on_reliable_network = True
+            self.record_sd_restoration()
+        if self.sd_healthy_on_reliable_network and loss > self.sd_recovery_loss_limit + 0.05:
+            self.sd_recovery_network_impaired = True
+        eligible = self.sd_recovery_network_impaired and reliable and not in_sd
+        if self.policy_version != ROLLING_RECOVERY_POLICY_VERSION:
+            # Rolling snapshots overlap. Only count probes emitted by this check,
+            # and restart the confirmation sequence on any freshly observed loss.
+            if eligible and fresh_probes > 0 and fresh_losses == 0:
+                self.sd_recovery_clean_probes += fresh_probes
+            else:
+                self.sd_recovery_clean_probes = 0
+            return self.sd_recovery_clean_probes >= self.sd_recovery_min_fresh_probes
+        if eligible:
+            self.sd_recovery_clean_checks += 1
+        else:
+            self.sd_recovery_clean_checks = 0
+        return self.sd_recovery_clean_checks >= 2
+
+    def record_sd_restoration(self):
+        self.sd_recovery_network_impaired = False
+        self.sd_recovery_clean_checks = 0
+        self.sd_recovery_clean_probes = 0
 
     def select(self, context, current_architecture):
         estimates, confidences, raw_scores = self.values(context)

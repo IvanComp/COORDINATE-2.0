@@ -8,7 +8,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sim import simulator
-from sim.contextual_bandit import ConservativeContextualBandit, REWARD_VERSION, context_reward, service_status
+from sim.contextual_bandit import (
+    BOUNDED_PROBE_POLICY_VERSION, LEGACY_POLICY_VERSION, ROLLING_RECOVERY_POLICY_VERSION,
+    STRICT_SD_POLICY_VERSION, ConservativeContextualBandit,
+    REWARD_VERSION, context_reward, service_status,
+)
 from sim.core import Clock, Item, Robot, Room, Space
 from sim.env_maps import topologyName_dict
 from sim.rtlola_monitor import RTLolaMonitor, resolve_rtlola_binary
@@ -372,6 +376,7 @@ class SimulatorRegressions(unittest.TestCase):
                     phases = [{'start': first_failure, 'end': 1801, 'FAIL_PROB': 1}]
                     result = self.run_scenario(
                         root / name, **settings, EXPIRATION_TIME=[expiry] * 3, PHASES=phases,
+                        BANDIT_RECOVERY_POLICY=LEGACY_POLICY_VERSION,
                     )
                     with Path(result.logfile).with_name('events_overhead.csv').open() as events:
                         checks = list(csv.DictReader(events))
@@ -398,6 +403,15 @@ class SimulatorRegressions(unittest.TestCase):
                             self.assertEqual(row['context_latency_missing'], 'True')
                             self.assertEqual((row['raw_latency'], row['latency']), ('', ''))
                             self.assertGreaterEqual(float(row['bandit_feedback_elapsed_s']), 300)
+                        protected = self.run_scenario(
+                            root / f'{name}-protected', **settings,
+                            EXPIRATION_TIME=[expiry] * 3, PHASES=phases,
+                            BANDIT_RECOVERY_POLICY=STRICT_SD_POLICY_VERSION,
+                        )
+                        self.assertEqual(protected.metrics['switch_count'], 0)
+                        with Path(protected.logfile).with_name('events_overhead.csv').open() as events:
+                            self.assertTrue(any(row['switch_reason'] == 'no_supported_sd_improvement'
+                                                for row in csv.DictReader(events)))
                     if first_failure:
                         self.assertEqual(result.metrics['delivered'], 1)
                         self.assertGreater(float(checks[0]['latency']), 0)
@@ -496,6 +510,96 @@ class SimulatorRegressions(unittest.TestCase):
         with patch.object(bandit, 'values', return_value=(revised, confidence, revised)):
             self.assertEqual(bandit.select_recovery(observed, ce)['candidate_architecture'], fd)
 
+    def test_recovery_leaves_sd_only_for_supported_improvement(self):
+        cfg = SimpleNamespace(BANDIT_OBJECTIVE_MODE='completion-only', BANDIT_UCB_ALPHA=0.5)
+        bandit = ConservativeContextualBandit(cfg)
+        ce, sd, fd = bandit.actions
+        bandit.counts = {ce: 8, sd: 8, fd: 0}
+        observed = {'completion_rate': 0.4, 'completion_available': True, 'terminal_tasks_window': 6}
+        learned = {ce: 0.7, sd: 0.6, fd: 0.95}
+        confidence = {ce: 0.4, sd: 0.0, fd: 0.4}
+        upper = {action: learned[action] + 0.5 * confidence[action] for action in bandit.actions}
+        with patch.object(bandit, 'values', return_value=(learned, confidence, upper)):
+            self.assertEqual(bandit.select_recovery(observed, sd)['reason'], 'sd_context_probe')
+            bandit.record_sd_recovery_probe(observed, fd)
+            bandit.record_sd_recovery_probe(observed, ce)
+            decision = bandit.select_recovery(observed, sd)
+            self.assertEqual(decision['candidate_architecture'], sd)
+            self.assertEqual(decision['reason'], 'no_supported_sd_improvement')
+        legacy = ConservativeContextualBandit(SimpleNamespace(
+            **vars(cfg), BANDIT_RECOVERY_POLICY=LEGACY_POLICY_VERSION,
+        ))
+        legacy.counts = dict(bandit.counts)
+        with patch.object(legacy, 'values', return_value=(learned, confidence, upper)):
+            self.assertEqual(legacy.select_recovery(observed, sd)['candidate_architecture'], fd)
+        confidence[ce] = 0.02
+        with patch.object(bandit, 'values', return_value=(learned, confidence, upper)):
+            self.assertEqual(bandit.select_recovery(observed, sd)['candidate_architecture'], ce)
+
+    def test_network_recovery_restores_previously_healthy_sd_after_two_checks(self):
+        bandit = ConservativeContextualBandit(SimpleNamespace(BANDIT_RECOVERY_POLICY=ROLLING_RECOVERY_POLICY_VERSION))
+        _, sd, fd = bandit.actions
+        reliable_sd = {'current_architecture': sd, 'network_probe_loss_rate': 0.0}
+        reliable_fd = dict(reliable_sd, current_architecture=fd)
+        impaired_fd = dict(reliable_fd, network_probe_loss_rate=0.5)
+        self.assertFalse(bandit.observe_sd_restoration(impaired_fd, 'degraded', 20))
+        self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20))
+        self.assertFalse(bandit.observe_sd_restoration(reliable_sd, 'healthy', 20))
+        self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20))
+        self.assertFalse(bandit.observe_sd_restoration(impaired_fd, 'degraded', 20))
+        self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20))
+        self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 14))
+        self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20))
+        self.assertTrue(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20))
+        bandit.record_sd_restoration()
+        self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20))
+        legacy = ConservativeContextualBandit(SimpleNamespace(BANDIT_RECOVERY_POLICY=BOUNDED_PROBE_POLICY_VERSION))
+        for context in (reliable_sd, impaired_fd, reliable_fd, reliable_fd):
+            self.assertFalse(legacy.observe_sd_restoration(context, 'healthy', 20))
+
+    def test_sd_restoration_requires_fresh_probes_and_restarts_after_loss(self):
+        bandit = ConservativeContextualBandit(SimpleNamespace())
+        _, sd, fd = bandit.actions
+        reliable_sd = {'current_architecture': sd, 'network_probe_loss_rate': 0.0}
+        reliable_fd = dict(reliable_sd, current_architecture=fd)
+        impaired_fd = dict(reliable_fd, network_probe_loss_rate=0.5)
+        self.assertFalse(bandit.observe_sd_restoration(reliable_sd, 'healthy', 20, 5, 0))
+        self.assertFalse(bandit.observe_sd_restoration(impaired_fd, 'healthy', 20, 5, 3))
+        for _ in range(2):
+            self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20))
+        for _ in range(4):
+            self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20, 5, 0))
+        self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20, 5, 1))
+        for _ in range(4):
+            self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20, 5, 0))
+        self.assertTrue(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20, 5, 0))
+        bandit.record_sd_restoration()
+        self.assertFalse(bandit.observe_sd_restoration(reliable_fd, 'healthy', 20, 5, 0))
+
+    def test_fd_recovery_trials_require_sustained_loss_and_observed_low_demand(self):
+        bandit = ConservativeContextualBandit(SimpleNamespace())
+        _, sd, fd = bandit.actions
+        context = {'arrival_rate_norm': 0.7, 'current_architecture': sd, 'completion_available': True,
+                   'terminal_tasks_window': 24, 'completion_rate': 0.35}
+        for _ in range(11):
+            bandit.observe_fd_recovery(context, 5, 4)
+            self.assertIsNone(bandit.fd_recovery_choice(context, True))
+        bandit.observe_fd_recovery(context, 5, 4)
+        self.assertEqual(bandit.fd_recovery_choice(context, True), (fd, 'fd_probe_under_sustained_loss'))
+        bandit.record_fd_recovery_probe(context)
+        self.assertIsNone(bandit.fd_recovery_choice(context, True))
+        fd_context = dict(context, current_architecture=fd, completion_rate=0.2)
+        self.assertEqual(
+            bandit.fd_recovery_choice(fd_context, False), (fd, 'fd_retained_under_sustained_loss'),
+        )
+        self.assertIsNone(bandit.fd_recovery_choice(fd_context, True))
+        self.assertEqual(
+            bandit.fd_recovery_choice(dict(fd_context, completion_rate=0.45), True),
+            (fd, 'fd_retained_under_sustained_loss'),
+        )
+        bandit.observe_fd_recovery(dict(context, arrival_rate_norm=1.0), 5, 4)
+        self.assertIsNone(bandit.fd_recovery_choice(context, True))
+
     def test_delivering_robot_returns_even_if_another_task_waits_at_destination(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = simulator._build_cfg(str(self.scenario_config(Path(directory) / 'run', **QUIET_LOGS)))
@@ -513,3 +617,25 @@ class SimulatorRegressions(unittest.TestCase):
             self.assertIs(robot.move(ts), shipped)
             self.assertEqual(robot.optRoute, [rooms[0]])
             self.assertEqual(clock.getNextEvent(), (20.0, 'move-0'))
+
+    def test_fd_robot_returns_to_source_if_recovery_target_expires_in_transit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = {**QUIET_LOGS, 'ARCHITECTURE': 'decentralized'}
+            cfg = simulator._build_cfg(str(self.scenario_config(Path(directory) / 'run', **settings)))
+            rooms = [Room(i) for i in range(4)]
+            clock = Clock()
+            space = Space(cfg, rooms, topologyName_dict['line4'], clock)
+            robot = Robot(cfg, 0, False, space, cfg.LOGFILE)
+            item = Item(cfg, cfg.LOGFILE, 0, space, 0, imp=1, target=rooms[1])
+            item.setLocation(rooms[1])
+            space.availItems.append(item)
+            robot._fd_recovery_item = item
+            robot.recovery(0)
+            space.expireItem(item, 5)
+            ts, event = clock.getNextEvent()
+            self.assertEqual((ts, event), (10.0, 'move-0'))
+            robot.move(ts)
+            self.assertIsNone(robot._fd_recovery_item)
+            self.assertEqual(clock.getNextEvent(), (20.0, 'move-0'))
+            robot.move(20.0)
+            self.assertIs(robot.getLocation(), space.getSource())

@@ -30,10 +30,10 @@ from paper_plot_style import (  # noqa: E402
     save,
     style_axes,
 )
+from paper_experiment_utils import FD_POLICY_VERSION as FD_POLICY
 from run_rq2_experiments import RQ2_EXPERIMENT_PROFILE
 
 
-FD_POLICY = "legacy-local-retry-v7"
 SECONDS_PER_DAY = 24 * 3600
 
 # One row per objective weighting in each of the two figures.

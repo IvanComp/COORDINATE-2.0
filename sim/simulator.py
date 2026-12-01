@@ -576,7 +576,7 @@ def _run(config_path, collect_tasks):
     phased_arrivals = _PhasedArrivals(cfg, transitions, seed) if transitions else None
     variable_arrivals = phased_arrivals is not None and phased_arrivals.variable
 
-    from .contextual_bandit import BANDIT_POLICIES, POLICY_VERSION, ConservativeContextualBandit
+    from .contextual_bandit import BANDIT_POLICIES, ConservativeContextualBandit
 
     adaptation_policy = str(cfg.ADAPTATION_POLICY).lower()
     contextual = cfg.ARCHITECTURE == 'dynamic-adaptation' and adaptation_policy in BANDIT_POLICIES
@@ -708,7 +708,7 @@ def _run(config_path, collect_tasks):
     min_time_between_switches = float(getattr(cfg, 'ADAPTATION_MIN_SWITCH_INTERVAL', 30.0))
     candidate_history = []
     bandit_policy = ConservativeContextualBandit(cfg) if contextual else None
-    bandit_policy_version = POLICY_VERSION if contextual else None
+    bandit_policy_version = bandit_policy.policy_version if contextual else None
     bandit_pending_action = None
     bandit_pending_context = None
     bandit_pending_started_at = None
@@ -875,12 +875,11 @@ def _run(config_path, collect_tasks):
                 last_adaptation_check = ts
                 probe_samples = max(1, int(getattr(cfg, 'NETWORK_PROBE_SAMPLES_PER_CHECK', 5)))
                 probe_loss_probability = max(0.0, min(1.0, float(cfg.COMM_FAIL_PROB)))
+                fresh_probe_losses = 0
                 for _ in range(probe_samples):
-                    probe_event = (
-                        'network_probe_lost'
-                        if np.random.uniform() < probe_loss_probability
-                        else 'network_probe_delivered'
-                    )
+                    probe_lost = np.random.uniform() < probe_loss_probability
+                    fresh_probe_losses += int(probe_lost)
+                    probe_event = 'network_probe_lost' if probe_lost else 'network_probe_delivered'
                     rtlola_monitor.send_event(ts, -1, -1, -1, -1, -1, probe_event)
                 
                 # Start overhead measurement
@@ -1000,8 +999,17 @@ def _run(config_path, collect_tasks):
                         else:
                             switch_reason = 'waiting_feedback_window'
 
+                    restore_sd = bandit_policy.observe_sd_restoration(
+                        bandit_context, service_state, runtime_metrics['network_probe_count'],
+                        probe_samples, fresh_probe_losses,
+                    )
+                    bandit_policy.observe_fd_recovery(bandit_context, probe_samples, fresh_probe_losses)
                     decision_due = False
-                    if service_state == 'healthy':
+                    if (restore_sd and observation_end >= architecture_since + bandit_feedback_window
+                            and ts - last_switch_time >= min_time_between_switches):
+                        candidate_arch = best_arch = 'semi-decentralized'
+                        switch_reason = 'network_recovered_return_to_sd'
+                    elif service_state == 'healthy':
                         switch_reason = 'service_healthy'
                     elif service_state == 'unknown':
                         if switch_reason not in {'waiting_terminal_outcomes', 'waiting_latency_observations'}:
@@ -1015,6 +1023,14 @@ def _run(config_path, collect_tasks):
                     else:
                         decision_due = True
 
+                    if decision_due and sustained_completion_failure:
+                        fd_recovery = bandit_policy.fd_recovery_choice(
+                            bandit_context, observation_end >= architecture_since + 2 * bandit_feedback_window,
+                        )
+                        if fd_recovery is not None:
+                            candidate_arch, switch_reason = fd_recovery
+                            best_arch = candidate_arch
+                            decision_due = False
                     if decision_due:
                         decision = bandit_policy.select_recovery(bandit_context, current_arch)
                         candidate_arch = decision['candidate_architecture']
@@ -1142,6 +1158,12 @@ def _run(config_path, collect_tasks):
 
                 switched_now = best_arch != current_arch
                 if switched_now:
+                    if switch_reason == 'sd_context_probe':
+                        bandit_policy.record_sd_recovery_probe(bandit_context, best_arch)
+                    elif switch_reason == 'network_recovered_return_to_sd':
+                        bandit_policy.record_sd_restoration()
+                    elif switch_reason == 'fd_probe_under_sustained_loss':
+                        bandit_policy.record_fd_recovery_probe(bandit_context)
                     adaptation_switch_count += 1
                     switches.append((ts, best_arch))
                     last_switch_time = ts

@@ -120,6 +120,12 @@ def parse_args() -> argparse.Namespace:
         help="Independent simulations in parallel; 0 automatically uses available CPUs (up to 6).",
     )
     parser.add_argument("--fail-fast", action="store_true", help="Stop immediately if a run fails.")
+    parser.add_argument(
+        "--extended-sweep",
+        action="store_true",
+        help="Sweep workload, fleet size and topology size around the nominal point "
+             "(scalability design of the four-RQ paper) instead of running the nominal point only.",
+    )
     return parser.parse_args()
 
 
@@ -206,7 +212,9 @@ def build_campaign_rows(args: argparse.Namespace) -> list[dict[str, Any]]:
             key = (sim_days, item_spawn, n_robots, n_rooms)
             if key in seen:
                 index = seen[key]
-                conditions[index] = (conditions[index][0] + "," + slice_name, *key)
+                labels = conditions[index][0].split(",")
+                labels += [name for name in slice_name.split(",") if name not in labels]
+                conditions[index] = (",".join(labels), *key)
             else:
                 seen[key] = len(conditions)
                 conditions.append((slice_name, *key))
@@ -215,6 +223,13 @@ def build_campaign_rows(args: argparse.Namespace) -> list[dict[str, Any]]:
         # it carries their combined slice label and appears in every panel.
         for value in selected_sim_days(args):
             add_condition("workload,fleet,topology_size", sim_days=value)
+            if getattr(args, "extended_sweep", False):
+                for spawn in EXTENDED_ITEM_SPAWNING_TIMES:
+                    add_condition("workload", sim_days=value, item_spawn=spawn)
+                for robots in EXTENDED_ROBOT_COUNTS:
+                    add_condition("fleet", sim_days=value, n_robots=robots)
+                for rooms in EXTENDED_ROOM_COUNTS:
+                    add_condition("topology_size", sim_days=value, n_rooms=rooms)
         coord_labels = selected_coord_labels(args)
         repetitions = args.repetitions
 

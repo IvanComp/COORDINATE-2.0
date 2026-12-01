@@ -1,100 +1,128 @@
-#!/usr/bin/env python3
-"""Merge the per-repetition sandboxes of a LEONARDO campaign.
-
-For every RQ, all CSV files written by the runners in
-<campaign-root>/rep_XX/Paper Results/<RQ>/ are concatenated into
-<out>/<RQ>/<same file name>. runs.csv and errors.csv are de-duplicated on
-run_id. A completeness report lists, for each configuration and mechanism,
-which repetitions are missing or failed, so a re-submission can fill them.
-"""
-
 from __future__ import annotations
 
 import argparse
+import csv
+import gzip
 import json
-import re
+import os
+import shutil
+from collections import defaultdict
+from itertools import chain
 from pathlib import Path
 
-import pandas as pd
-
-ID_COLS = {"run_id"}
-# Columns that identify a configuration (any present subset is used).
-CONFIG_COLS = [
-    "profile", "topology", "n_rooms", "item_spawning_time", "n_robots", "n_malicious",
-    "malicious_ratio", "fail_prob", "msg_loss", "msg_loss_prob", "comp_time", "comm_time", "sim_days",
-]
+from job import work_groups
 
 
-def read_any(path: Path) -> pd.DataFrame:
-    return pd.read_csv(path, low_memory=False, compression="infer")
+def open_csv(path, mode):
+    opener = gzip.open if path.suffix == ".gz" else open
+    return opener(path, mode + "t", encoding="utf-8", newline="")
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--campaign-root", required=True, type=Path)
-    p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--rqs", default="RQ1,RQ2,RQ3,RQ4")
-    p.add_argument("--expected-reps", type=int, default=None,
-                   help="Expected repetitions per configuration (default: number of sandboxes).")
-    args = p.parse_args()
+def merge_file(paths, target):
+    columns = {}
+    for path in paths:
+        with open_csv(path, "r") as stream:
+            columns.update(dict.fromkeys(csv.DictReader(stream).fieldnames or ()))
+    if not columns:
+        return
+    temp = target.with_name(".tmp-" + target.name)
+    with open_csv(temp, "w") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(columns))
+        writer.writeheader()
+        for path in paths:
+            with open_csv(path, "r") as source:
+                writer.writerows(csv.DictReader(source))
+    temp.replace(target)
 
-    sandboxes = sorted(d for d in args.campaign_root.glob("rep_*") if d.is_dir())
-    if not sandboxes:
-        raise SystemExit(f"No rep_* sandboxes in {args.campaign_root}")
-    expected = args.expected_reps or len(sandboxes)
-    report: dict = {"campaign_root": str(args.campaign_root), "sandboxes": [s.name for s in sandboxes], "rqs": {}}
 
-    for rq in [r.strip() for r in args.rqs.split(",") if r.strip()]:
-        files: dict[str, list[pd.DataFrame]] = {}
-        for sb in sandboxes:
-            rq_dir = sb / "Paper Results" / rq
-            if not rq_dir.is_dir():
-                continue
-            rep = int(re.sub(r"\D", "", sb.name))
-            for f in sorted(list(rq_dir.glob("*.csv")) + list(rq_dir.glob("*.csv.gz"))):
-                df = read_any(f)
-                df.insert(0, "sandbox_rep", rep)
-                files.setdefault(f.name, []).append(df)
-        if not files:
-            print(f"[merge] {rq}: no results found")
-            continue
-        out_dir = args.out / rq
-        out_dir.mkdir(parents=True, exist_ok=True)
-        rq_report: dict = {"files": {}}
-        for name, frames in files.items():
-            merged = pd.concat(frames, ignore_index=True, sort=False)
-            if name in {"runs.csv", "errors.csv"} and "run_id" in merged.columns:
-                merged = merged.drop_duplicates(subset="run_id", keep="last")
-            merged.to_csv(out_dir / name, index=False, compression="infer")
-            rq_report["files"][name] = int(len(merged))
-            print(f"[merge] {rq}/{name}: {len(merged)} rows")
+def validate_runs(path, reps, rq):
+    with path.open(newline="") as source:
+        rows = list(csv.DictReader(source))
+    keys = defaultdict(dict)
+    for row in rows:
+        if row["status"] != "ok":
+            raise RuntimeError(f"Failed run in {path}: {row}")
+        rep, seed = int(row["rep"]), int(row["seed"])
+        objective = row.get("bandit_completion_weight", "") if rq == "RQ2" else ""
+        key = (seed - rep, row.get("architecture") or row["coord_label"], row.get("profile", ""), objective)
+        if rep in keys[key]:
+            raise RuntimeError(f"Duplicate repetition in {path}: {key}, {rep}")
+        keys[key][rep] = seed
+    if not keys or any(set(entries) != set(range(1, reps + 1)) for entries in keys.values()):
+        raise RuntimeError(f"Incomplete seed coverage: {path}")
+    return len(rows)
 
-        runs_path = out_dir / "runs.csv"
-        if runs_path.exists():
-            runs = pd.read_csv(runs_path, low_memory=False)
-            ok = runs[runs.get("status", "ok") == "ok"] if "status" in runs.columns else runs
-            keys = [c for c in CONFIG_COLS if c in ok.columns] + (["coord_label"] if "coord_label" in ok.columns else [])
-            if keys and "rep" in ok.columns:
-                counts = ok.groupby(keys, dropna=False)["rep"].nunique().reset_index(name="reps_ok")
-                incomplete = counts[counts["reps_ok"] < expected]
-                incomplete.to_csv(out_dir / "incomplete_configs.csv", index=False)
-                rq_report.update({
-                    "runs_ok": int(len(ok)),
-                    "runs_not_ok": int(len(runs) - len(ok)),
-                    "configs_x_mechanisms": int(len(counts)),
-                    "incomplete": int(len(incomplete)),
-                    "expected_reps": expected,
-                })
-                print(f"[merge] {rq}: {len(ok)} ok runs, {len(incomplete)} config x mechanism cells "
-                      f"with fewer than {expected} repetitions (see incomplete_configs.csv)")
-        report["rqs"][rq] = rq_report
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    manifest = args.campaign_root / "campaign_manifest.txt"
-    if manifest.exists():
-        (args.out / "campaign_manifest.txt").write_text(manifest.read_text())
-    (args.out / "merge_report.json").write_text(json.dumps(report, indent=2))
-    print(f"[merge] report: {args.out / 'merge_report.json'}")
+def fault_summary(directory):
+    groups = defaultdict(list)
+    with (directory / "runs.csv").open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            groups[(row["profile"], row["arm"])].append(row)
+    summary = []
+    for (profile, arm), rows in groups.items():
+        created = sum(int(r["created"]) for r in rows)
+        delivered = sum(int(r["delivered"]) for r in rows)
+        scores = {}
+        for metric, weight in (
+            ("relative_latency_s", "delivered"),
+            ("within_5min_pct", "complete_followup"),
+            ("within_10min_pct", "complete_followup"),
+            ("elapsed_until_delivery_or_deadline_s", "complete_followup"),
+        ):
+            scores[metric] = sum(float(r[metric]) * int(r[weight]) for r in rows) / sum(
+                int(r[weight]) for r in rows
+            )
+        summary.append({"profile": profile, "arm": arm, "repetitions": len(rows),
+                        "created": created, "delivered": delivered,
+                        "delivery_pct": 100 * delivered / created, **scores})
+    with (directory / "summary.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
+        writer.writeheader()
+        writer.writerows(summary)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("repetitions", type=int)
+    args = parser.parse_args()
+    root = Path(os.environ["CAMPAIGN_ROOT"])
+    mode, rq1, rq3 = (root / "layout").read_text().split()
+    files = defaultdict(lambda: defaultdict(list))
+    manifests = []
+    for kind, count in work_groups(mode, rq1, rq3).items():
+        for i in range(args.repetitions * count):
+            done = root / "tasks" / kind / f"{i:04d}" / "done.json"
+            result = json.loads(done.read_text())
+            manifests.append(result)
+            for rq, directory in result["results"]:
+                path = root / directory
+                for file in chain(sorted(path.glob("*.csv")), sorted(path.glob("*.csv.gz"))):
+                    files[rq][file.name].append(file)
+    if len({json.dumps(r["signature"], sort_keys=True) for r in manifests}) != 1:
+        raise RuntimeError("Different CPU or software signatures across campaign jobs")
+    expected = ("RQ1", "RQ2", "RQ3", "RQ4", "FAULTS")
+    if set(files) != set(expected):
+        raise RuntimeError(f"Missing datasets: {set(expected) - set(files)}")
+    merged = root / "merged"
+    counts = {}
+    for rq in expected:
+        output = merged / rq
+        output.mkdir(parents=True, exist_ok=True)
+        for name, paths in files[rq].items():
+            if name != "errors.csv":
+                merge_file(paths, output / name)
+        counts[rq] = validate_runs(output / "runs.csv", args.repetitions, rq)
+    fault_summary(merged / "FAULTS")
+    with (merged / "FAULTS" / "runs.csv").open(newline="") as source:
+        workloads = defaultdict(set)
+        for row in csv.DictReader(source):
+            workloads[row["seed"]].add(row["workload_sha256"])
+    if any(len(hashes) != 1 for hashes in workloads.values()):
+        raise RuntimeError("Fault-window workload differs across profiles or mechanisms")
+    for name in ("implementation.sha256", "python.freeze", "python.module", "layout", "git_revision.txt"):
+        shutil.copy2(root / name, merged / name)
+    (merged / "campaign_manifest.json").write_text(json.dumps({"counts": counts, "tasks": manifests}, indent=2))
+    print(json.dumps(counts))
 
 
 if __name__ == "__main__":

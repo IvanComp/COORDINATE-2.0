@@ -1,42 +1,33 @@
 #!/usr/bin/env bash
-# Submit the 10-repetition campaign as a SLURM job array + a merge job.
-#   bash scripts/leonardo/submit_10x.sh test   # 2 reps, 2 simulated days, 8 runs per RQ
-#   bash scripts/leonardo/submit_10x.sh full   # 10 reps, full campaign
-# Re-running "full" after a timeout resumes from what each sandbox already has.
 set -euo pipefail
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT_DIR"
-MODE="${1:-test}"
-
+export MODE="${1:-test}"
 case "$MODE" in
-    test)
-        export REPS="${REPS:-1-2}"
-        export CAMPAIGN_NAME="${CAMPAIGN_NAME:-coordinate_10x_test}"
-        export MERGED_DIR_NAME="${MERGED_DIR_NAME:-leonardo_10x_test}"
-        export EXTRA_ARGS="${EXTRA_ARGS:---sim-days 2 --limit 8}"
-        export CPUS_PER_REP="${CPUS_PER_REP:-8}"
-        export TIME_PER_REP="${TIME_PER_REP:-00:30:00}"
-        ;;
-    full) ;;
-    *) echo "Usage: $0 test|full"; exit 2 ;;
+    full) reps=10; aux_shards=8 ;;
+    test) reps=2; aux_shards=4; AUX_TIME=00:30:00; RQ1_SHARDS=1; RQ3_SHARDS=1; RQ1_TIME=00:30:00; RQ3_TIME=00:30:00
+          export RQ1_SHARDS RQ3_SHARDS RQ1_TIME RQ3_TIME ;;
+    *) echo "Usage: $0 test|full" >&2; exit 2 ;;
 esac
-source scripts/leonardo/config.sh
-
-# Sandboxes are cheap to (re)build and keep the code in sync with this checkout.
-bash scripts/leonardo/prepare_campaign.sh >/dev/null
-mkdir -p slurm_logs
-
-common=(--account="$SBATCH_ACCOUNT" --partition="$SBATCH_PARTITION" --qos="$SBATCH_QOS")
-# Exported variables (REPS, RQS, EXTRA_ARGS, CAMPAIGN_*) reach the job.
-export ROOT_DIR REPS RQS EXTRA_ARGS CAMPAIGN_NAME CAMPAIGN_ROOT MERGED_DIR_NAME MACHINE_LABEL
-
-array_id=$(sbatch --parsable "${common[@]}" --export=ALL \
-    --array="$REPS" --cpus-per-task="$CPUS_PER_REP" --mem="$MEM_PER_REP" --time="$TIME_PER_REP" \
-    scripts/leonardo/campaign_10x.slurm)
-merge_id=$(sbatch --parsable "${common[@]}" --export=ALL \
-    --dependency="afterany:${array_id}" scripts/leonardo/merge_10x.slurm)
-
-echo "[submit] mode=$MODE reps=$REPS rqs=$RQS cpus/rep=$CPUS_PER_REP time/rep=$TIME_PER_REP"
-echo "[submit] campaign root: $CAMPAIGN_ROOT"
-echo "[submit] array job: $array_id   merge job: $merge_id"
-echo "[submit] monitor:  squeue -u \$USER ;  tail -f slurm_logs/10x-${array_id}_1.out"
+source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
+: "${SBATCH_ACCOUNT:?Set SBATCH_ACCOUNT to your CINECA project account}"
+for value in "$RQ1_SHARDS" "$RQ3_SHARDS" "$RQ1_MAX_NODES" "$RQ3_MAX_NODES" "$AUX_MAX_NODES"; do
+    [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "Shard and node counts must be positive integers." >&2; exit 2; }
+done
+(( RQ1_SHARDS <= 100 && RQ3_SHARDS <= 31 )) || { echo "Too many shards." >&2; exit 2; }
+export CAMPAIGN_ROOT RQ1_SHARDS RQ3_SHARDS
+bash -l "$REPO_DIR/scripts/leonardo/prepare_campaign.sh"
+[[ "$(cat "$CAMPAIGN_ROOT/layout")" == "$MODE $RQ1_SHARDS $RQ3_SHARDS" ]] ||
+    { echo "Use the prepared layout or a new CAMPAIGN_ROOT." >&2; exit 2; }
+cd "$CAMPAIGN_ROOT"
+scripts="$CAMPAIGN_ROOT/source/scripts/leonardo"
+common=(--account="$SBATCH_ACCOUNT" --partition=dcgp_usr_prod --qos=normal)
+node=(--nodes=1 --ntasks=1 --exclusive --hint=nomultithread --mem=0 --cpus-per-task=2)
+rq1=$(sbatch --parsable "${common[@]}" "${node[@]}" --time="$RQ1_TIME" \
+    --array="0-$((reps*RQ1_SHARDS-1))%$RQ1_MAX_NODES" "$scripts/campaign_10x.slurm" rq1 "$reps")
+timed=$(sbatch --parsable "${common[@]}" "${node[@]}" --time="$RQ3_TIME" \
+    --array="0-$((reps*RQ3_SHARDS-1))%$RQ3_MAX_NODES" "$scripts/campaign_10x.slurm" timed "$reps")
+aux=$(sbatch --parsable "${common[@]}" "${node[@]}" --time="$AUX_TIME" \
+    --array="0-$((reps*aux_shards-1))%$AUX_MAX_NODES" "$scripts/campaign_10x.slurm" aux "$reps")
+merge=$(sbatch --parsable "${common[@]}" --dependency="afterok:${rq1%%;*}:${timed%%;*}:${aux%%;*}" --kill-on-invalid-dep=yes \
+    "$scripts/merge_10x.slurm" "$reps")
+printf 'RQ1: %s\nRQ3/RQ4: %s\nRQ2/Faults: %s\nMerge: %s\nCampaign: %s\n' "$rq1" "$timed" "$aux" "$merge" "$CAMPAIGN_ROOT"
+printf '%s\n' "${rq1%%;*}" "${timed%%;*}" "${aux%%;*}" "${merge%%;*}" > "$CAMPAIGN_ROOT/jobs.txt"

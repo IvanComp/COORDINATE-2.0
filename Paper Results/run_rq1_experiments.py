@@ -46,7 +46,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from itertools import product
 from pathlib import Path
 
-from paper_experiment_utils import RQ1_PROFILE_ID
+from paper_experiment_utils import FD_POLICY_VERSION, RQ1_PROFILE_ID
 
 PAPER_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PAPER_ROOT.parent
@@ -183,7 +183,6 @@ PAPER_BASE_TOPOLOGY = "ring25"
 PAPER_BASE_N_ROOMS = 25
 DEFAULT_COORD_LABELS = ["CE", "SD", "FD", "DA"]
 RQ1_METRIC_VERSION = "relative-latency-v1"
-FD_POLICY_VERSION = "legacy-local-retry-v7"
 RQ1_WORKLOAD_SLICE = "workload"
 RQ1_TOPOLOGY_SLICE = "topology"
 RQ1_SIZE_SLICE = "size"
@@ -605,10 +604,7 @@ def completed_run_ids(rows: list[dict], sim_days: int) -> set[str]:
                 continue
             if str(row.get("analysis_metric_version", "")) != RQ1_METRIC_VERSION:
                 continue
-            if (
-                str(row.get("coord_label", "")) in {"FD", "DA"}
-                and str(row.get("fd_policy_version", "")) != FD_POLICY_VERSION
-            ):
+            if str(row.get("fd_policy_version", "")) != FD_POLICY_VERSION:
                 continue
             completed.add(run_id)
     return completed

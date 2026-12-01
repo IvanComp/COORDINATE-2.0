@@ -425,13 +425,8 @@ class Robot:
             delivered_item = self.item
             self.dropItem(simTime, delivered=True)
             self.memoryItem = None
-        elif self._fd_recovery_item is not None and self.position == self.destination:
-            recovery_item = self._fd_recovery_item
-            self._fd_recovery_item = None
-            if recovery_item in self.space.availItems and recovery_item.getLocation() == self.position:
-                self.loadItem(recovery_item, simTime)
-            elif self.canLoadItem():
-                self.loadItem(self.space.getMoreImportantItem(room=nextRoom), simTime)
+        elif self._load_fd_recovery_item(simTime):
+            pass
         elif self.memoryItem is not None:
             if self.memoryItem[0].getImportance() > self.space.getMaxImportance(room=nextRoom):
                 self.optRoute = self.space.findRoute(self.position, self.memoryItem[1], strategy=self.cfg.FIND_ROUTE_STRATEGY)
@@ -453,6 +448,16 @@ class Robot:
             # rescue request.  A malicious agent still attempts the request.
             self._fakeFailure(nextRoom, simTime)
         return delivered_item
+
+    def _load_fd_recovery_item(self, simTime):
+        item = self._fd_recovery_item
+        if item is None or self.position != self.destination:
+            return False
+        self._fd_recovery_item = None
+        if item not in self.space.availItems or item.getLocation() != self.position:
+            return False
+        self.loadItem(item, simTime)
+        return True
 
     def _fail(self, simTime):
         if np.random.uniform() < self.cfg.FAIL_PROB:

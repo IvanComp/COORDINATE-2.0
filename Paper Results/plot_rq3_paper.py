@@ -32,11 +32,10 @@ from paper_plot_style import (  # noqa: E402
     save,
     style_axes,
 )
-from paper_experiment_utils import RQ1_PROFILE_ID
+from paper_experiment_utils import FD_POLICY_VERSION, RQ1_PROFILE_ID
 
 
 METRIC_VERSION = "relative-latency-v1"
-FD_POLICY_VERSION = "legacy-local-retry-v7"
 NOMINAL_TOPOLOGY = "ring25"
 
 SWEEPS = (

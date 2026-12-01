@@ -54,7 +54,7 @@ COORD_TO_ARCH = {
 }
 
 ARCH_TO_COORD = {arch: label for label, arch in COORD_TO_ARCH.items()}
-FD_POLICY_VERSION = "legacy-local-retry-v7"
+FD_POLICY_VERSION = "legacy-local-retry-v8"
 RQ1_PROFILE_ID = "table-aligned-rq1-v2"
 
 EXTENDED_ROOM_COUNTS = [4, 9, 16, 25, 36, 49]

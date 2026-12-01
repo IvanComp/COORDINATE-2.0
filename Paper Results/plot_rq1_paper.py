@@ -24,11 +24,10 @@ from paper_plot_style import (  # noqa: E402
     save,
     style_axes,
 )
-from paper_experiment_utils import RQ1_PROFILE_ID
+from paper_experiment_utils import FD_POLICY_VERSION, RQ1_PROFILE_ID
 
 
 METRIC_VERSION = "relative-latency-v1"
-FD_POLICY_VERSION = "legacy-local-retry-v7"
 TOPOLOGIES = (("mesh25", "Mesh"), ("ring25", "Ring"), ("tree25", "Tree"))
 SWEEPS = (
     ("workload", "item_spawning_time", [90, 120, 150, 180, 210, 240, 270, 300], r"$T_{spawn}$ [sec]"),
