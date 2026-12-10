@@ -51,7 +51,7 @@ def write_latex(table: pd.DataFrame, path: Path, caption: str, label: str) -> Pa
     frame = table.reset_index()
     columns = list(frame.columns)
     lines = [
-        r"\begin{table}[t]",
+        r"\begin{table}[pos=!htbp]",  # cas-dc (Elsevier) float syntax
         r"\centering",
         rf"\caption{{{caption}}}",
         rf"\label{{{label}}}",

@@ -22,7 +22,7 @@ class RunResult:
     tasks: dict[int, TaskRecord] = field(default_factory=dict)
 
 
-def summarize_run(sim_time, last_time, created, expired, failed, recovered, deliveries, switches, overhead):
+def summarize_run(sim_time, last_time, created, expired, failed, recovered, deliveries, switches, overhead, expirations=()):
     latencies = sorted(latency for latency, _ in deliveries)
     delivered = len(deliveries)
     switch_counts = {
@@ -59,6 +59,26 @@ def summarize_run(sim_time, last_time, created, expired, failed, recovered, deli
         'adapt_overhead_ms_p95': total_overheads[round((len(overhead) - 1) * 0.95)] if overhead else None,
         'rtlola_query_ms_mean': statistics.mean(sample['rtlola_query_ms'] for sample in overhead) if overhead else None,
         'scoring_ms_mean': statistics.mean(sample['scoring_ms'] for sample in overhead) if overhead else None,
+        **censored_latency_metrics(deliveries, expirations),
+    }
+
+
+def censored_latency_metrics(deliveries, expirations):
+    """Latency that also counts expired items, each at the time it expired.
+
+    avg_relative_latency_s averages over delivered items only, so items that
+    expire leave the average. Here an expired item contributes the time it
+    waited until expiring (a lower bound of the latency it would have had).
+    """
+    relatives = [relative for _, relative in deliveries] + [relative for _, relative, _ in expirations]
+    latencies = [latency for latency, _ in deliveries] + [latency for latency, _, _ in expirations]
+    by_importance = {}
+    for _, _, importance in expirations:
+        by_importance[importance] = by_importance.get(importance, 0) + 1
+    return {
+        'avg_latency_incl_expired_s': statistics.mean(latencies) if latencies else None,
+        'avg_relative_latency_incl_expired_s': statistics.mean(relatives) if relatives else None,
+        **{f'expired_importance_{importance}': count for importance, count in sorted(by_importance.items())},
     }
 
 

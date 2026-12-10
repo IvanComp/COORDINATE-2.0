@@ -728,6 +728,7 @@ def _run(config_path, collect_tasks):
     item_min_delivery_times = {}  # Track ideal delivery time by item
     adaptation_latency_history = []  # Store aggregate latency seen at adaptation checks
     deliveries = []
+    expirations = []  # (latency, relative latency, importance) of expired items, for censored latency
     switches = []
     tasks = {}
     expired_count = failed_count = recovered_count = 0
@@ -865,8 +866,13 @@ def _run(config_path, collect_tasks):
                 if collect_tasks:
                     tasks[idx].outcome = 'expire'
                     tasks[idx].ended_at = ts
-                item_create_times.pop(idx)
-                item_min_delivery_times.pop(idx)
+                expired_latency = ts - item_create_times.pop(idx)
+                expired_min_delivery_time = item_min_delivery_times.pop(idx)
+                expirations.append((
+                    expired_latency,
+                    max(0.0, expired_latency - expired_min_delivery_time),
+                    item.getImportance(),
+                ))
                 expired_window.append(ts)
                 expired_window = _prune_times(expired_window, ts, latency_window_duration)
             
@@ -1342,6 +1348,7 @@ def _run(config_path, collect_tasks):
     metrics = summarize_run(
         cfg.SIM_TIME, clock.getTime(), itemIdx, expired_count, failed_count, recovered_count,
         deliveries, switches, adaptation_overhead_samples,
+        expirations=expirations,
     )
     metrics['trace_rows'] = trace_rows
     if bandit_policy_version is not None:

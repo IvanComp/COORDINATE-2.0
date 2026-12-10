@@ -5,7 +5,7 @@
 U="${LEONARDO_USER:-icompagn}"
 HOST="${LEONARDO_HOST:-login.leonardo.cineca.it}"
 STEP_ACCOUNT="${STEP_ACCOUNT:-ivan.compagnucci@gssi.it}"
-SBATCH_ACCOUNT="${SBATCH_ACCOUNT:-INF26_enesma}"
+SBATCH_ACCOUNT="${SBATCH_ACCOUNT:-inf26_enesma_0}"
 REMOTE_DIR="${REMOTE_DIR:-COORDINATE-2.0}"
 SSHOPTS=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o LogLevel=ERROR)
 limit() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }   # macOS has no `timeout`
